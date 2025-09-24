@@ -25,9 +25,16 @@ mergeInto(LibraryManager.library, {
             var uri = UTF8ToString(uriPtr);
             var protocol = UTF8ToString(protocolPtr);
             var authToken = UTF8ToString(authTokenPtr);
-            if (authToken)
-            {
-                var tokenUrl = new URL('v1/identity/websocket-token', host);
+            if (authToken) {
+                // Parse the host URL to preserve any existing path
+                var hostUrl = new URL(host);
+                var tokenPath = hostUrl.pathname;
+                if (tokenPath && !tokenPath.endsWith('/')) {
+                    tokenPath += '/';
+                }
+                tokenPath += 'v1/identity/websocket-token';
+                
+                var tokenUrl = new URL(tokenPath, hostUrl.origin);
                 tokenUrl.protocol = host.startsWith("wss://") ? 'https:' : 'http:';
                 var headers = new Headers();
                 headers.set('Authorization', `Bearer ${authToken}`);
