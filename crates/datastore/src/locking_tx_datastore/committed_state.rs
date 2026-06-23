@@ -79,6 +79,8 @@ pub struct CommittedState {
     /// Pages are shared between all modules running on a particular host,
     /// not allocated per-module.
     pub(super) page_pool: PagePool,
+    /// Total bytes occupied by physical pages in committed tables.
+    datastore_page_bytes: u64,
     /// We track the read sets for each view in the committed state.
     /// We check each reducer's write set against these read sets.
     /// Any overlap will trigger a re-evaluation of the affected view,
@@ -124,6 +126,7 @@ impl MemoryUsage for CommittedState {
             blob_store,
             index_id_map,
             page_pool: _,
+            datastore_page_bytes,
             read_sets,
             view_instances,
             ephemeral_tables,
@@ -133,6 +136,7 @@ impl MemoryUsage for CommittedState {
             + tables.heap_usage()
             + blob_store.heap_usage()
             + index_id_map.heap_usage()
+            + datastore_page_bytes.heap_usage()
             + read_sets.heap_usage()
             + view_instances.heap_usage()
             + ephemeral_tables.heap_usage()
@@ -205,8 +209,42 @@ impl CommittedState {
             read_sets: <_>::default(),
             view_instances: <_>::default(),
             page_pool,
+            datastore_page_bytes: 0,
             ephemeral_tables: <_>::default(),
         }
+    }
+
+    /// Returns committed datastore table page bytes.
+    pub fn datastore_page_bytes(&self) -> u64 {
+        self.datastore_page_bytes
+    }
+
+    /// Returns committed datastore bytes.
+    ///
+    /// This currently includes the pages allocated by the datastore
+    /// and the objects stored in the [`BlobStore`].
+    ///
+    /// TODO: Eventually this should also include index bytes
+    /// once indexes are managed by the page cache.
+    pub fn datastore_memory_bytes(&self) -> u64 {
+        self.datastore_page_bytes + self.blob_store.physical_bytes_used_by_blobs()
+    }
+
+    /// Recomputes `datastore_page_bytes` from committed tables.
+    ///
+    /// This is only used for bootstrap, snapshot restore, and replay paths.
+    pub(super) fn rebuild_datastore_page_bytes(&mut self) {
+        self.datastore_page_bytes = self.tables.values().map(Table::page_bytes).sum();
+    }
+
+    /// Called when a new page is added to committed state.
+    fn add_datastore_page_bytes(&mut self, bytes: u64) {
+        self.datastore_page_bytes += bytes;
+    }
+
+    /// Called when a page is removed from committed state.
+    pub(super) fn sub_datastore_page_bytes(&mut self, bytes: u64) {
+        self.datastore_page_bytes -= bytes;
     }
 
     /// Extremely delicate function to bootstrap the system tables.
@@ -349,6 +387,7 @@ impl CommittedState {
 
         // This is purely a sanity check to ensure that we are setting the ids correctly.
         self.assert_system_table_schemas_match()?;
+        self.rebuild_datastore_page_bytes();
         Ok(())
     }
 
@@ -668,13 +707,20 @@ impl CommittedState {
                 // we just want to include them in subscriptions and the commitlog.
                 Self::collect_inserts(page_pool, truncates, tx_data, &tx_bs, table_id, tx_table, |_| {});
             } else {
-                let (commit_table, commit_blob_store, page_pool) =
-                    self.get_table_and_blob_store_or_create(table_id, schema);
-                Self::collect_inserts(page_pool, truncates, tx_data, &tx_bs, table_id, tx_table, |row| {
-                    commit_table
-                        .insert(page_pool, commit_blob_store, row)
-                        .expect("Failed to insert when merging commit");
-                });
+                let page_bytes_added = {
+                    let (commit_table, commit_blob_store, page_pool) =
+                        self.get_table_and_blob_store_or_create(table_id, schema);
+                    let page_bytes_before = commit_table.page_bytes();
+                    Self::collect_inserts(page_pool, truncates, tx_data, &tx_bs, table_id, tx_table, |row| {
+                        commit_table
+                            .insert(page_pool, commit_blob_store, row)
+                            .expect("Failed to insert when merging commit");
+                    });
+                    let page_bytes_after = commit_table.page_bytes();
+                    debug_assert!(page_bytes_after >= page_bytes_before);
+                    page_bytes_after - page_bytes_before
+                };
+                self.add_datastore_page_bytes(page_bytes_added);
             }
         }
     }
@@ -760,6 +806,7 @@ impl CommittedState {
                 // We don't need to deal with sub-components.
                 // That is, we don't need to add back indices and such.
                 // Instead, there will be separate pending schema changes like `IndexRemoved`.
+                self.add_datastore_page_bytes(table.page_bytes());
                 self.tables.insert(table_id, table);
 
                 // Incase, the table was ephemeral, add it back to that set as well.
@@ -772,7 +819,9 @@ impl CommittedState {
                 // We don't need to deal with sub-components.
                 // That is, we don't need to remove indices and such.
                 // Instead, there will be separate pending schema changes like `IndexAdded`.
-                self.tables.remove(&table_id);
+                if let Some(table) = self.tables.remove(&table_id) {
+                    self.sub_datastore_page_bytes(table.page_bytes());
+                }
                 // Incase, the table was ephemeral, remove it from that set as well.
                 self.ephemeral_tables.remove(&table_id);
             }
